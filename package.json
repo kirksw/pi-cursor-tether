@@ -1,21 +1,21 @@
 {
-  "name": "pi-cursor-tether",
+  "name": "pi-grok-tether",
   "version": "0.1.0",
-  "description": "Use Cursor Agent in Pi through the official Cursor ACP CLI",
+  "description": "Use Grok Build in Pi through its official ACP interface",
   "type": "module",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/kirksw/pi-cursor-tether.git"
+    "url": "git+https://github.com/kirksw/pi-grok-tether.git"
   },
-  "homepage": "https://github.com/kirksw/pi-cursor-tether",
+  "homepage": "https://github.com/kirksw/pi-grok-tether",
   "bugs": {
-    "url": "https://github.com/kirksw/pi-cursor-tether/issues"
+    "url": "https://github.com/kirksw/pi-grok-tether/issues"
   },
   "keywords": [
     "pi-package",
     "pi-extension",
-    "cursor",
+    "grok",
     "acp",
     "agent-client-protocol",
     "provider"
@@ -42,7 +42,7 @@
     "check": "npm run typecheck && npm test",
     "pack:check": "npm pack --dry-run",
     "prepublishOnly": "npm run check",
-    "test:e2e": "node scripts/e2e.mjs --fixture"
+    "test:e2e": "node scripts/e2e.mjs --fixture && node scripts/e2e.mjs --fixture --cursor"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "^1.6.0",

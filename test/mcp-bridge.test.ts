@@ -12,6 +12,13 @@ const tools: Tool[] = [
 		description: "Echo text",
 		parameters: Type.Object({ text: Type.String() }),
 	},
+	{
+		name: "action",
+		description: "Run literal action",
+		parameters: Type.Object({
+			mode: Type.Union([Type.Literal("add"), Type.Literal("remove")]),
+		}),
+	},
 ];
 
 describe("PiMcpBridge", () => {
@@ -30,9 +37,12 @@ describe("PiMcpBridge", () => {
 		try {
 			await client.connect(transport as Parameters<typeof client.connect>[0]);
 			const catalog = await client.listTools();
-			expect(catalog.tools.map((tool) => tool.name)).toEqual(["pi_echo"]);
+			expect(catalog.tools.map((tool) => tool.name)).toEqual(["pi_echo", "pi_action"]);
+			const actionSchema = catalog.tools.find((tool) => tool.name === "pi_action")?.inputSchema as { properties?: { mode?: { anyOf?: Array<{ const?: string }> } } };
+			expect(actionSchema.properties?.mode?.anyOf?.map((item) => item.const)).toEqual(["add", "remove"]);
 			const invalid = await client.callTool({ name: "pi_echo", arguments: { text: 7 } });
 			expect(invalid.isError).toBe(true);
+			expect(JSON.stringify(invalid.content)).toContain("/text");
 			expect(onCall).not.toHaveBeenCalled();
 			const valid = await client.callTool({ name: "pi_echo", arguments: { text: "hello" } });
 			expect(valid.content).toEqual([{ type: "text", text: "hello" }]);
@@ -53,6 +63,24 @@ describe("PiMcpBridge", () => {
 				body: "{}",
 			});
 			expect(crossOrigin.status).toBe(403);
+			const badJson = await fetch(descriptor.url, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					authorization: descriptor.headers[0]!.value,
+				},
+				body: "{not-json",
+			});
+			expect(badJson.status).toBe(400);
+			const tooLarge = await fetch(descriptor.url, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					authorization: descriptor.headers[0]!.value,
+				},
+				body: "x".repeat(1024 * 1024 + 16),
+			});
+			expect(tooLarge.status).toBe(413);
 		} finally {
 			await client.close();
 			await bridge.close();

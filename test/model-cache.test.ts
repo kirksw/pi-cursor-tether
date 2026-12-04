@@ -3,23 +3,23 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { loadModelCache, saveModelCache, MODEL_CACHE_MAX_AGE_MS } from "../src/acp/model-cache.js";
-import { parseModelExtension } from "../src/models.js";
+import { parseModelRecords } from "../src/models.js";
 
 describe("model cache", () => {
-	it("loads matching fresh Cursor versions", () => {
-		const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "cursor-models-")), "models.json");
-		const definitions = parseModelExtension({ models: [{ value: "model", name: "Model", configOptions: [] }] });
-		saveModelCache(definitions, "cursor-v1", file);
-		expect(loadModelCache("cursor-v1", file)?.map((item) => item.id)).toEqual(["model"]);
-		expect(loadModelCache("cursor-v2", file)).toBeUndefined();
+	it("loads matching fresh Grok versions", () => {
+		const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "grok-models-")), "models.json");
+		const definitions = parseModelRecords({ models: [{ value: "model", name: "Model", configOptions: [] }] });
+		saveModelCache(definitions, "grok-v1", file);
+		expect(loadModelCache("grok-v1", file)?.map((item) => item.id)).toEqual(["model"]);
+		expect(loadModelCache("grok-v2", file)).toBeUndefined();
 		expect(fs.statSync(file).mode & 0o777).toBe(0o600);
 	});
 
 	it("accepts last-known catalogs for up to 30 days while honoring a shorter requested age", () => {
-		const root = fs.mkdtempSync(path.join(os.tmpdir(), "cursor-models-"));
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "grok-models-"));
 		try {
 			const file = path.join(root, "models.json");
-			const definitions = parseModelExtension({ models: [{ value: "model", name: "Model" }] });
+			const definitions = parseModelRecords({ models: [{ value: "model", name: "Model" }] });
 			saveModelCache(definitions, "v", file);
 			const data = JSON.parse(fs.readFileSync(file, "utf8"));
 			data.fetchedAt = Date.now() - 3 * 24 * 60 * 60_000;

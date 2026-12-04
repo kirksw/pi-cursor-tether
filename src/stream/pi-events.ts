@@ -17,6 +17,8 @@ import { emptyUsage } from "./usage.js";
 export class PiEventWriter {
 	readonly stream: AssistantMessageEventStream;
 	readonly message: AssistantMessage;
+	readonly closed: Promise<void>;
+	private resolveClosed!: () => void;
 	private open: { kind: "text" | "thinking"; index: number } | undefined;
 	private started = false;
 	private terminal = false;
@@ -27,6 +29,7 @@ export class PiEventWriter {
 
 	constructor(model: Model<Api>) {
 		this.stream = createAssistantMessageEventStream();
+		this.closed = new Promise((resolve) => { this.resolveClosed = resolve; });
 		this.message = {
 			role: "assistant",
 			content: [],
@@ -83,6 +86,7 @@ export class PiEventWriter {
 		this.message.stopReason = reason;
 		this.stream.push({ type: "done", reason, message: this.message });
 		this.stream.end();
+		this.resolveClosed();
 	}
 
 	fail(cause: unknown, aborted = false): void {
@@ -93,6 +97,7 @@ export class PiEventWriter {
 		const error = errorMessage(cause);
 		Object.assign(this.message, { stopReason: reason, errorMessage: error });
 		endStreamWithError(this.stream, this.message, error, reason);
+		this.resolveClosed();
 	}
 
 	private ensureStarted(): void {

@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { cursorAcpArgs } from "../src/acp/process.js";
+import { GrokProcess } from "../src/acp/process.js";
 
-describe("Cursor process arguments", () => {
-	it("puts permission flags before acp", () => {
-		expect(cursorAcpArgs("prompt")).toEqual(["acp"]);
-		expect(cursorAcpArgs("auto-review")).toEqual(["--auto-review", "acp"]);
-		expect(cursorAcpArgs("full-access")).toEqual(["--force", "acp"]);
+describe("Grok process", () => {
+	it("uses the stdio agent without sharing a Grok leader", async () => {
+		const child = new GrokProcess({ cwd: process.cwd(), command: process.execPath });
+		try { expect(child.args).toEqual(["agent", "--no-leader", "stdio"]); }
+		finally { await child.close(); }
 	});
 });
