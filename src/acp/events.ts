@@ -6,30 +6,22 @@ export type AcpActivity =
 	| { type: "tool" | "plan" | "status"; text: string }
 	| { type: "unknown"; updateType: string };
 
-export function cursorActionRequired(modelId: string, delta: string): string | undefined {
-	if (delta.trim().toLowerCase() !== "check your settings to continue") return undefined;
-	if (/fable/iu.test(modelId)) {
-		return "Cursor requires acceptance of Claude Fable 5/5.1's data-retention policy before this model can run. Open the Cursor web dashboard, go to Settings → Models/Model Access → Claude Fable 5.1 → View Policy, review and accept it, then retry. For a team account, an administrator may need to accept it. The provider cannot accept this policy on your behalf. See https://cursor.com/docs/models/claude-fable-5";
-	}
-	return "Cursor blocked this request pending an account or model setting. Open Cursor Settings or the Cursor web dashboard, resolve the requested setting, and retry.";
-}
-
-export function mapSessionUpdate(notification: SessionNotification): AcpActivity[] {
+export function mapSessionUpdate(notification: SessionNotification, agent = "Grok"): AcpActivity[] {
 	const update = notification.update;
 	switch (update.sessionUpdate) {
 		case "agent_message_chunk": return update.content.type === "text" ? [{ type: "text", delta: update.content.text }] : [];
 		case "agent_thought_chunk": return update.content.type === "text" ? [{ type: "thought", delta: update.content.text }] : [];
-		case "tool_call": return [{ type: "tool", text: `\n[Cursor tool: ${clean(update.title)}${update.status ? ` — ${update.status}` : ""}]\n` }];
+		case "tool_call": return [{ type: "tool", text: `\n[${agent} tool: ${clean(update.title)}${update.status ? ` — ${update.status}` : ""}]\n` }];
 		case "tool_call_update": {
 			const label = update.title ? clean(update.title) : clean(update.toolCallId);
 			const details = toolContentText(update.content);
-			return [{ type: "tool", text: `\n[Cursor tool update: ${label}${update.status ? ` — ${update.status}` : ""}]${details ? `\n${details}\n` : "\n"}` }];
+			return [{ type: "tool", text: `\n[${agent} tool update: ${label}${update.status ? ` — ${update.status}` : ""}]${details ? `\n${details}\n` : "\n"}` }];
 		}
 		case "plan": {
 			const lines = update.entries.map((entry) => `- [${entry.status}] ${clean(entry.content)}`);
-			return lines.length ? [{ type: "plan", text: `\n[Cursor plan]\n${lines.join("\n")}\n` }] : [];
+			return lines.length ? [{ type: "plan", text: `\n[${agent} plan]\n${lines.join("\n")}\n` }] : [];
 		}
-		case "current_mode_update": return [{ type: "status", text: `\n[Cursor mode: ${clean(update.currentModeId)}]\n` }];
+		case "current_mode_update": return [{ type: "status", text: `\n[${agent} mode: ${clean(update.currentModeId)}]\n` }];
 		default: return [{ type: "unknown", updateType: update.sessionUpdate }];
 	}
 }

@@ -1,4 +1,4 @@
-import type { NewSessionResponse, SessionConfigOption } from "@agentclientprotocol/sdk";
+import type { InitializeResponse, NewSessionResponse, SessionConfigOption } from "@agentclientprotocol/sdk";
 import type { Model, ThinkingLevel, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import { API_ID, PROVIDER_ID } from "./constants.js";
 
@@ -6,17 +6,18 @@ const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const;
 const MAX_MODELS = 256;
 const MAX_CONFIG_OPTIONS = 32;
 
-export interface CursorModelDefinition {
+export interface GrokModelDefinition {
 	id: string;
 	name: string;
 	configOptions: SessionConfigOption[];
+	contextTokens?: number;
 	model: Model<typeof API_ID>;
 }
 
-export const FALLBACK_DEFINITIONS: CursorModelDefinition[] = [definition("default", "Auto", [])];
+export const FALLBACK_DEFINITIONS: GrokModelDefinition[] = [definition("default", "Auto", [])];
 export const FALLBACK_MODELS = FALLBACK_DEFINITIONS.map((item) => item.model);
 
-export function parseModelExtension(response: Record<string, unknown>): CursorModelDefinition[] {
+export function parseModelRecords(response: Record<string, unknown>): GrokModelDefinition[] {
 	const values = Array.isArray(response.models) ? response.models.slice(0, MAX_MODELS) : [];
 	return values.flatMap((value) => {
 		if (!value || typeof value !== "object") return [];
@@ -25,19 +26,50 @@ export function parseModelExtension(response: Record<string, unknown>): CursorMo
 		if (!id || !validId(id)) return [];
 		const name = typeof record.name === "string" && record.name.trim() ? record.name.trim() : id;
 		const configOptions = Array.isArray(record.configOptions) ? record.configOptions.slice(0, MAX_CONFIG_OPTIONS) as SessionConfigOption[] : [];
-		return [definition(id, name, configOptions)];
+		const context = record.contextTokens;
+		return [definition(id, name, configOptions, typeof context === "number" && Number.isSafeInteger(context) && context > 0 ? context : undefined)];
 	});
 }
 
-export function parseSessionModels(session: Pick<NewSessionResponse, "models" | "configOptions">): CursorModelDefinition[] {
-	const modelOption = session.configOptions?.find((option) => option.category === "model" || option.id === "model");
-	if (modelOption?.type === "select") {
-		return flattenOptions(modelOption.options).flatMap((option) => validId(option.value) ? [definition(option.value, option.name || option.value, [])] : []);
-	}
-	return (session.models?.availableModels ?? []).flatMap((item) => validId(item.modelId) ? [definition(item.modelId, item.name || item.modelId, [])] : []);
+export function parseGrokModels(response: Pick<InitializeResponse, "_meta">): GrokModelDefinition[] {
+	return parseModelState(response._meta?.modelState);
 }
 
-export function dedupeDefinitions(definitions: CursorModelDefinition[]): CursorModelDefinition[] {
+export function parseGrokSessionModels(session: Pick<NewSessionResponse, "models" | "configOptions" | "_meta">): GrokModelDefinition[] {
+	const models = parseModelState(session.models ?? session._meta?.modelState);
+	if (models.length) return models;
+	const picker = session.configOptions?.find((option) => option.category === "model" || option.id === "model");
+	if (picker?.type !== "select") return [];
+	return flattenOptions(picker.options).slice(0, MAX_MODELS).flatMap(({ value, name }) =>
+		validId(value) ? [definition(value, name, [])] : []);
+}
+
+function parseModelState(value: unknown): GrokModelDefinition[] {
+	const state = asRecord(value);
+	const available = Array.isArray(state?.availableModels) ? state.availableModels.slice(0, MAX_MODELS) : [];
+	return available.flatMap((item) => {
+		const model = asRecord(item);
+		if (typeof model?.modelId !== "string" || !validId(model.modelId)) return [];
+		const meta = asRecord(model._meta);
+		const options = Array.isArray(meta?.reasoningEfforts) ? meta.reasoningEfforts.slice(0, MAX_CONFIG_OPTIONS).flatMap((item) => {
+			const effort = asRecord(item);
+			return typeof effort?.value === "string" ? [{ value: effort.value, name: typeof effort.label === "string" ? effort.label : effort.value }] : [];
+		}) : [];
+		const configs: SessionConfigOption[] = meta?.supportsReasoningEffort === true && options.length ? [{
+			id: "reasoning_effort", category: "thought_level", type: "select", name: "Reasoning effort",
+			currentValue: typeof meta.reasoningEffort === "string" ? meta.reasoningEffort : options[0]!.value, options,
+		}] : [];
+		const context = meta?.totalContextTokens;
+		return [definition(model.modelId, typeof model.name === "string" ? model.name : model.modelId, configs,
+			typeof context === "number" && Number.isSafeInteger(context) && context > 0 ? context : undefined)];
+	});
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+	return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+export function dedupeDefinitions(definitions: GrokModelDefinition[]): GrokModelDefinition[] {
 	const seen = new Set<string>();
 	return definitions.filter((item) => !seen.has(item.id) && seen.add(item.id));
 }
@@ -68,12 +100,24 @@ export function resolveReasoningConfig(
 	return output;
 }
 
+export function cursorModelChoice(option: SessionConfigOption, modelId: string): string | undefined {
+	if (option.type !== "select") return undefined;
+	const choices = flattenOptions(option.options);
+	// Cursor's catalog advertises base IDs, while session selection requires an advertised variant.
+	const exact = choices.find(({ value }) => value === modelId)?.value;
+	if (exact) return exact;
+	if (typeof option.currentValue === "string" && option.currentValue.startsWith(`${modelId}[`) && option.currentValue.endsWith("]") && choices.some(({ value }) => value === option.currentValue)) {
+		return option.currentValue;
+	}
+	return choices.find(({ value }) => value.startsWith(`${modelId}[`) && value.endsWith("]"))?.value;
+}
+
 export function hasOptionValue(option: SessionConfigOption, value: string | boolean): boolean {
 	if (option.type === "boolean") return typeof value === "boolean";
 	return typeof value === "string" && flattenOptions(option.options).some((item) => item.value === value);
 }
 
-function definition(id: string, name: string, configOptions: SessionConfigOption[]): CursorModelDefinition {
+function definition(id: string, name: string, configOptions: SessionConfigOption[], contextTokens?: number): GrokModelDefinition {
 	const levels = availableReasoningLevels(configOptions);
 	const reasoning = levels.length > 0;
 	const map: ThinkingLevelMap = {
@@ -89,6 +133,7 @@ function definition(id: string, name: string, configOptions: SessionConfigOption
 		id,
 		name,
 		configOptions,
+		...(contextTokens === undefined ? {} : { contextTokens }),
 		model: {
 			id,
 			name,
@@ -99,7 +144,7 @@ function definition(id: string, name: string, configOptions: SessionConfigOption
 			...(reasoning ? { thinkingLevelMap: map } : {}),
 			input: ["text", "image"],
 			cost: ZERO_COST,
-			contextWindow: contextWindow(configOptions),
+			contextWindow: contextTokens ?? contextWindow(configOptions),
 			maxTokens: 65_536,
 		},
 	};

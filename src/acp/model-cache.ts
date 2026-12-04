@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import { CONFIG_ROOT } from "../config.js";
 import path from "node:path";
-import type { CursorModelDefinition } from "../models.js";
-import { parseModelExtension } from "../models.js";
+import type { GrokModelDefinition } from "../models.js";
+import { parseModelRecords } from "../models.js";
 
 const DEFAULT_PATH = path.join(CONFIG_ROOT, "models.json");
 // Last-known models are safe to show before online refresh, but cannot linger indefinitely.
@@ -11,49 +11,54 @@ const MAX_CACHE_BYTES = 2 * 1024 * 1024;
 
 interface ModelCacheFile {
 	version: 1;
-	cursorVersion: string;
+	grokVersion: string;
 	fetchedAt: number;
-	models: Array<{ value: string; name: string; configOptions: CursorModelDefinition["configOptions"] }>;
+	models: Array<{ value: string; name: string; configOptions: GrokModelDefinition["configOptions"]; contextTokens?: number }>;
 }
 
 export function loadModelCache(
-	cursorVersion: string | undefined,
+	grokVersion: string | undefined,
 	file = DEFAULT_PATH,
 	maxAgeMs = MODEL_CACHE_MAX_AGE_MS,
-): CursorModelDefinition[] | undefined {
-	if (!cursorVersion) return undefined;
+): GrokModelDefinition[] | undefined {
+	if (!grokVersion) return undefined;
 	try {
 		if (fs.statSync(file).size > MAX_CACHE_BYTES) return undefined;
 		const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<ModelCacheFile>;
 		if (
 			parsed.version !== 1 ||
-			parsed.cursorVersion !== cursorVersion ||
+			parsed.grokVersion !== grokVersion ||
 			typeof parsed.fetchedAt !== "number" ||
 			parsed.fetchedAt > Date.now() + 5 * 60_000 ||
 			Date.now() - parsed.fetchedAt > maxAgeMs ||
 			!Array.isArray(parsed.models)
 		) return undefined;
-		const definitions = parseModelExtension({ models: parsed.models });
+		const definitions = parseModelRecords({ models: parsed.models });
 		return definitions.length ? definitions : undefined;
 	} catch { return undefined; }
 }
 
 export function saveModelCache(
-	definitions: readonly CursorModelDefinition[],
-	cursorVersion: string | undefined,
+	definitions: readonly GrokModelDefinition[],
+	grokVersion: string | undefined,
 	file = DEFAULT_PATH,
 ): void {
-	if (!cursorVersion || !definitions.length) return;
+	if (!grokVersion || !definitions.length) return;
 	const data: ModelCacheFile = {
 		version: 1,
-		cursorVersion,
+		grokVersion,
 		fetchedAt: Date.now(),
-		models: definitions.map((item) => ({ value: item.id, name: item.name, configOptions: item.configOptions })),
+		models: definitions.map((item) => ({ value: item.id, name: item.name, configOptions: item.configOptions, ...(item.contextTokens === undefined ? {} : { contextTokens: item.contextTokens }) })),
 	};
 	fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-	const temporary = `${file}.${process.pid}.tmp`;
-	fs.writeFileSync(temporary, `${JSON.stringify(data)}\n`, { mode: 0o600 });
-	fs.renameSync(temporary, file);
+	const temporary = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
+	try {
+		fs.writeFileSync(temporary, `${JSON.stringify(data)}\n`, { mode: 0o600 });
+		fs.renameSync(temporary, file);
+	} catch (error) {
+		fs.rmSync(temporary, { force: true });
+		throw error;
+	}
 }
 
 export function clearModelCache(file = DEFAULT_PATH): void { fs.rmSync(file, { force: true }); }

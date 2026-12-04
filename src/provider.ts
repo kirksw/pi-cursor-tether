@@ -9,65 +9,67 @@ import type {
 	SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 
-import { hasCursorLogin, loginCursor } from "./acp/auth.js";
+import { loginBackend } from "./acp/auth.js";
 import { saveModelCache } from "./acp/model-cache.js";
-import { cursorVersion } from "./acp/process.js";
-import { MANAGED_AUTH_MARKER } from "./constants.js";
+import { backendVersion, resolveBackendCommand } from "./acp/process.js";
+import { BACKENDS, MANAGED_AUTH_MARKER, type Backend } from "./constants.js";
 import { loadConfig } from "./config.js";
 import { FALLBACK_MODELS } from "./models.js";
-import { CursorRuntime } from "./runtime.js";
+import { GrokRuntime } from "./runtime.js";
 
-export interface CursorProviderBundle {
-	provider: Provider<"cursor-tether">;
-	runtime: CursorRuntime;
-	setModels: (next: readonly Model<"cursor-tether">[]) => void;
+type TetherApi = typeof BACKENDS[Backend]["id"];
+
+export interface GrokProviderBundle<A extends TetherApi = "grok-tether"> {
+	provider: Provider<A>;
+	runtime: GrokRuntime;
+	setModels: (next: readonly Model<"grok-tether">[]) => void;
 }
 
-export function createCursorProvider(
-	runtime = new CursorRuntime(loadConfig()),
-	initialModels: readonly Model<"cursor-tether">[] = FALLBACK_MODELS,
-): CursorProviderBundle {
-	let models = [...initialModels];
-	const setModels = (next: readonly Model<"cursor-tether">[]) => { models = [...next]; };
-	// Pi checks provider auth for multiple models during startup. Share the CLI
-	// check rather than launching `cursor-agent status` once per model.
-	let loginCheck: Promise<boolean> | undefined;
-	let loginCheckedAt = 0;
-	const checkCliLogin = (): Promise<boolean> => {
-		if (!loginCheck || Date.now() - loginCheckedAt >= 30_000) {
-			loginCheckedAt = Date.now();
-			loginCheck = hasCursorLogin().catch(() => false);
-		}
-		return loginCheck;
-	};
-	const provider: Provider<"cursor-tether"> = {
-		id: "cursor-tether",
-		name: "Cursor Tether",
+export function createGrokProvider(
+	runtime = new GrokRuntime(loadConfig()),
+	initialModels: readonly Model<"grok-tether">[] = FALLBACK_MODELS,
+): GrokProviderBundle {
+	return createTetherProvider("grok", runtime, initialModels);
+}
+
+export function createTetherProvider<B extends Backend>(
+	backend: B, runtime: GrokRuntime, initialModels: readonly Model<"grok-tether">[] = FALLBACK_MODELS, cachePath?: string,
+): GrokProviderBundle<typeof BACKENDS[B]["id"]> {
+	type A = typeof BACKENDS[B]["id"];
+	const { id, label, cli, apiKey } = BACKENDS[backend];
+	const mapModels = (next: readonly Model<"grok-tether">[]): Model<A>[] =>
+		withDefault(next).map((model) => ({ ...model, api: id, provider: id }));
+	let models = mapModels(initialModels);
+	const setModels = (next: readonly Model<"grok-tether">[]) => { models = mapModels(next); };
+	const provider: Provider<A> = {
+		id,
+		name: `${label} Tether`,
 		auth: {
 			oauth: {
-				name: "Cursor Agent CLI",
-				loginLabel: "Sign in with Cursor",
+				name: cli,
+				loginLabel: `Sign in with ${label}`,
 				async login(interaction) {
-					interaction.notify({ type: "progress", message: "Checking Cursor Agent CLI authentication…" });
-					await loginCursor(interaction.signal, (message) => interaction.notify({ type: "info", message }));
-					loginCheck = undefined;
+					interaction.notify({ type: "progress", message: `Starting ${cli} login...` });
+					await loginBackend(backend, interaction.signal, (message) => interaction.notify({ type: "info", message }));
 					return { type: "oauth", refresh: MANAGED_AUTH_MARKER, access: MANAGED_AUTH_MARKER, expires: Number.MAX_SAFE_INTEGER };
 				},
 				async refresh(credential) { return credential; },
 				async toAuth() { return { apiKey: MANAGED_AUTH_MARKER }; },
 			},
 			apiKey: {
-				name: "Cursor CLI credentials",
+				name: `${cli} credentials`,
 				async check({ ctx }) {
-					if (await ctx.env("CURSOR_API_KEY")) return { type: "api_key", source: "CURSOR_API_KEY" };
-					if (await ctx.env("CURSOR_AUTH_TOKEN")) return { type: "api_key", source: "CURSOR_AUTH_TOKEN" };
-					if (await checkCliLogin()) return { type: "api_key", source: "Cursor Agent CLI login" };
+					for (const key of backend === "cursor" ? [apiKey, "CURSOR_AUTH_TOKEN"] : [apiKey]) {
+						if (await ctx.env(key)) return { type: "api_key", source: key };
+					}
+					if (cliAvailable(backend)) return { type: "api_key", source: `${cli} (CLI-managed)` };
 					return undefined;
 				},
 				async resolve({ ctx }) {
-					if (await ctx.env("CURSOR_API_KEY")) return { auth: { apiKey: MANAGED_AUTH_MARKER }, source: "CURSOR_API_KEY" };
-					if (await ctx.env("CURSOR_AUTH_TOKEN")) return { auth: { apiKey: MANAGED_AUTH_MARKER }, source: "CURSOR_AUTH_TOKEN" };
-					if (await checkCliLogin()) return { auth: { apiKey: MANAGED_AUTH_MARKER }, source: "Cursor Agent CLI login" };
+					for (const key of backend === "cursor" ? [apiKey, "CURSOR_AUTH_TOKEN"] : [apiKey]) {
+						if (await ctx.env(key)) return { auth: { apiKey: MANAGED_AUTH_MARKER }, source: key };
+					}
+					if (cliAvailable(backend)) return { auth: { apiKey: MANAGED_AUTH_MARKER }, source: `${cli} (CLI-managed)` };
 					return undefined;
 				},
 			},
@@ -79,7 +81,7 @@ export function createCursorProvider(
 				const definitions = await runtime.discoverModels(MANAGED_AUTH_MARKER, context.signal);
 				const discovered = definitions.map((item) => item.model);
 				if (!discovered.length) return;
-				saveModelCache(definitions, cursorVersion());
+				saveModelCache(definitions, backendVersion(backend), cachePath);
 				await context.publish({ update: () => setModels(discovered) });
 			} catch { /* retain offline fallback */ }
 		},
@@ -89,8 +91,16 @@ export function createCursorProvider(
 	return { provider, runtime, setModels };
 }
 
-function stream(runtime: CursorRuntime, model: Model<"cursor-tether">, context: Context, options: ApiStreamOptions<"cursor-tether"> | SimpleStreamOptions | undefined): AssistantMessageEventStream {
+function stream<A extends TetherApi>(runtime: GrokRuntime, model: Model<A>, context: Context, options: ApiStreamOptions<A> | SimpleStreamOptions | undefined): AssistantMessageEventStream {
 	return runtime.stream(model, context, options as SimpleStreamOptions | undefined).stream;
 }
 
-export const CURSOR_ACP_API = "cursor-tether" satisfies Api;
+export const GROK_ACP_API = "grok-tether" satisfies Api;
+
+function withDefault(models: readonly Model<"grok-tether">[]): Model<"grok-tether">[] {
+	return [...FALLBACK_MODELS, ...models.filter((model) => model.id !== "default")];
+}
+
+function cliAvailable(backend: Backend): boolean {
+	try { resolveBackendCommand(backend); return true; } catch { return false; }
+}

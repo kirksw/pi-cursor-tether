@@ -3,20 +3,24 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 
 import type { PermissionMode } from "../config.js";
-import { CursorAcpError, redact } from "./errors.js";
+import { type Backend } from "../constants.js";
+import { GrokAcpError, redact } from "./errors.js";
 
 const STDERR_LIMIT = 16 * 1024;
 const KILL_GRACE_MS = 1_500;
 let nextGeneration = 1;
+let discoveredGrokCommand: string | undefined;
+let discoveredGrokVersion: string | undefined;
 let discoveredCursorCommand: string | undefined;
 let discoveredCursorVersion: string | undefined;
 
-export interface CursorProcessOptions {
+export interface GrokProcessOptions {
+	backend?: Backend;
+	permissionMode?: PermissionMode;
 	cwd: string;
 	command?: string;
 	args?: string[];
 	env?: NodeJS.ProcessEnv;
-	permissionMode?: PermissionMode;
 }
 
 export interface ProcessExit {
@@ -25,43 +29,73 @@ export interface ProcessExit {
 	stderrTail: string;
 }
 
-export function resolveCursorCommand(): string {
-	const configured = process.env.PI_CURSOR_TETHER_COMMAND?.trim();
+export function resolveGrokCommand(): string {
+	const configured = process.env.PI_GROK_TETHER_COMMAND?.trim();
 	if (configured) return configured;
-	if (discoveredCursorCommand) return discoveredCursorCommand;
-	for (const command of ["cursor-agent", "agent"]) {
+	if (discoveredGrokCommand) return discoveredGrokCommand;
+	for (const command of ["grok"]) {
 		const result = spawnSync(command, ["--version"], { encoding: "utf8", timeout: 5_000, windowsHide: true });
 		if (!result.error && result.status === 0) {
-			discoveredCursorCommand = command;
-			discoveredCursorVersion = result.stdout.trim() || result.stderr.trim() || undefined;
+			discoveredGrokCommand = command;
+			discoveredGrokVersion = result.stdout.trim() || result.stderr.trim() || undefined;
 			return command;
 		}
 	}
-	throw new CursorAcpError(
+	throw new GrokAcpError(
 		"spawn",
-		"Cursor Agent CLI was not found. Install it from https://cursor.com/docs/cli/installation and run cursor-agent login.",
+		"Grok Build was not found. Install it from https://docs.x.ai/build/overview and run grok login.",
 	);
 }
 
-export function cursorAcpArgs(mode: PermissionMode): string[] {
-	if (mode === "auto-review") return ["--auto-review", "acp"];
-	if (mode === "full-access") return ["--force", "acp"];
-	return ["acp"];
-}
-
-export function cursorVersion(command = resolveCursorCommand()): string | undefined {
+export function grokVersion(command = resolveGrokCommand()): string | undefined {
 	// The discovery probe already queried this version. Reuse it once for the
 	// startup cache lookup; subsequent calls (doctor/refresh) query it afresh.
-	if (command === discoveredCursorCommand && discoveredCursorVersion) {
-		const version = discoveredCursorVersion;
-		discoveredCursorVersion = undefined;
+	if (command === discoveredGrokCommand && discoveredGrokVersion) {
+		const version = discoveredGrokVersion;
+		discoveredGrokVersion = undefined;
 		return version;
 	}
 	const result = spawnSync(command, ["--version"], { encoding: "utf8", timeout: 5_000, windowsHide: true });
 	return result.status === 0 ? result.stdout.trim() || result.stderr.trim() || undefined : undefined;
 }
 
-export class CursorProcess {
+export function resolveCursorCommand(): string {
+	const configured = process.env.PI_CURSOR_TETHER_COMMAND?.trim();
+	if (configured) return configured;
+	if (discoveredCursorCommand) return discoveredCursorCommand;
+	const command = "cursor-agent";
+	const version = cliVersion(command);
+	if (version) {
+		discoveredCursorCommand = command;
+		discoveredCursorVersion = version;
+		return command;
+	}
+	throw new GrokAcpError("spawn", "Cursor Agent was not found. Install the legacy Cursor CLI or use the Nix launcher.");
+}
+
+export function cursorVersion(command = resolveCursorCommand()): string | undefined {
+	if (command === discoveredCursorCommand && discoveredCursorVersion) {
+		const version = discoveredCursorVersion;
+		discoveredCursorVersion = undefined;
+		return version;
+	}
+	return cliVersion(command);
+}
+
+export function cliVersion(command: string): string | undefined {
+	const result = spawnSync(command, ["--version"], { encoding: "utf8", timeout: 5_000, windowsHide: true });
+	return result.status === 0 ? result.stdout.trim() || result.stderr.trim() || undefined : undefined;
+}
+
+export function resolveBackendCommand(backend: Backend): string {
+	return backend === "cursor" ? resolveCursorCommand() : resolveGrokCommand();
+}
+
+export function backendVersion(backend: Backend): string | undefined {
+	return backend === "cursor" ? cursorVersion() : grokVersion();
+}
+
+export class GrokProcess {
 	readonly generation = nextGeneration++;
 	readonly child: ChildProcessWithoutNullStreams;
 	readonly input: ReadableStream<Uint8Array>;
@@ -74,9 +108,11 @@ export class CursorProcess {
 	private settled = false;
 	private closing?: Promise<void>;
 
-	constructor(options: CursorProcessOptions) {
-		this.command = options.command ?? resolveCursorCommand();
-		this.args = options.args ?? cursorAcpArgs(options.permissionMode ?? "prompt");
+	constructor(options: GrokProcessOptions) {
+		const backend = options.backend ?? "grok";
+		this.command = options.command ?? resolveBackendCommand(backend);
+		const cursorFlags = options.permissionMode === "auto-review" ? ["--auto-review"] : options.permissionMode === "full-access" ? ["--force"] : [];
+		this.args = options.args ?? (backend === "cursor" ? [...cursorFlags, "acp"] : ["agent", "--no-leader", "stdio"]);
 		let resolveExit!: (exit: ProcessExit) => void;
 		this.exited = new Promise((resolve) => { resolveExit = resolve; });
 
@@ -94,7 +130,7 @@ export class CursorProcess {
 			this.stderr = redact((this.stderr + chunk).slice(-STDERR_LIMIT));
 		});
 		child.once("error", (cause) => this.finish(resolveExit, null, null, `spawn failed: ${cause.message}`));
-		child.once("exit", (code, signal) => this.finish(resolveExit, code, signal, this.stderr));
+		child.once("close", (code, signal) => this.finish(resolveExit, code, signal, this.stderr));
 		this.input = Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>;
 		this.output = Writable.toWeb(child.stdin) as WritableStream<Uint8Array>;
 	}

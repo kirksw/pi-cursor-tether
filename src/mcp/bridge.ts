@@ -12,8 +12,8 @@ import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Value } from "typebox/value";
 
-import { CursorAcpError } from "../acp/errors.js";
-import { PACKAGE_VERSION, PERMISSION_TOOL_NAME, PLAN_TOOL_NAME, QUESTION_TOOL_NAME } from "../constants.js";
+import { GrokAcpError } from "../acp/errors.js";
+import { CURSOR_PERMISSION_TOOL_NAME, PACKAGE_VERSION, PERMISSION_TOOL_NAME } from "../constants.js";
 
 const BODY_LIMIT = 1024 * 1024;
 const SCHEMA_LIMIT = 64 * 1024;
@@ -70,12 +70,14 @@ export class PiMcpBridge {
 			});
 		});
 		this.server.maxConnections = 8;
+		this.server.headersTimeout = 10_000;
+		this.server.requestTimeout = 30_000;
 		await new Promise<void>((resolve, reject) => {
 			this.server?.once("error", reject);
 			this.server?.listen(0, "127.0.0.1", resolve);
 		});
 		const address = this.server.address();
-		if (!address || typeof address === "string") throw new CursorAcpError("spawn", "MCP bridge failed to bind");
+		if (!address || typeof address === "string") throw new GrokAcpError("spawn", "MCP bridge failed to bind");
 		this.url = `http://127.0.0.1:${address.port}/mcp`;
 		return this.descriptor();
 	}
@@ -91,7 +93,7 @@ export class PiMcpBridge {
 	}
 
 	private descriptor(): AcpMcpServer {
-		if (!this.url) throw new CursorAcpError("spawn", "MCP bridge is not listening");
+		if (!this.url) throw new GrokAcpError("spawn", "MCP bridge is not listening");
 		return {
 			type: "http",
 			name: "pi-bridge",
@@ -113,9 +115,20 @@ export class PiMcpBridge {
 			response.writeHead(401).end();
 			return;
 		}
-		const body = await readJson(request);
+		let body: unknown;
+		try {
+			body = await readJson(request);
+		} catch (error) {
+			if (error instanceof HttpBodyError) {
+				response.writeHead(error.status, { "content-type": "application/json" }).end(
+					JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: error.message } }),
+				);
+				return;
+			}
+			throw error;
+		}
 		const protocol = new Server(
-			{ name: "pi-cursor-tether-tools", version: PACKAGE_VERSION },
+			{ name: "pi-grok-tether-tools", version: PACKAGE_VERSION },
 			{ capabilities: { tools: {} } },
 		);
 		protocol.setRequestHandler(ListToolsRequestSchema, () => ({
@@ -131,7 +144,11 @@ export class PiMcpBridge {
 			const args = call.params.arguments ?? {};
 			try {
 				if (!Value.Check(tool.originalSchema, args)) {
-					return toolError("Arguments failed the original Pi tool schema");
+					const details = Value.Errors(tool.originalSchema, args)
+						.slice(0, 5)
+						.map((error) => `${error.instancePath || "/"}: ${error.message}`)
+						.join("; ");
+					return toolError(details ? `Arguments failed the original Pi tool schema: ${details}` : "Arguments failed the original Pi tool schema");
 				}
 			} catch {
 				return toolError("The original Pi tool schema could not validate these arguments");
@@ -172,7 +189,7 @@ function projectTools(tools: readonly Tool[], omissions: string[]): BridgeTool[]
 			omissions.push(`Tool limit ${MAX_TOOLS} reached`);
 			break;
 		}
-		if ([PERMISSION_TOOL_NAME, QUESTION_TOOL_NAME, PLAN_TOOL_NAME].includes(tool.name)) continue;
+		if (tool.name === PERMISSION_TOOL_NAME || tool.name === CURSOR_PERMISSION_TOOL_NAME) continue;
 		const mcpName = `pi_${tool.name}`.replace(/[^a-zA-Z0-9_-]/gu, "_").slice(0, 64);
 		if (!mcpName || names.has(mcpName)) {
 			omissions.push(`${tool.name}: duplicate or invalid projected name`);
@@ -211,20 +228,27 @@ function sanitizeSchema(value: unknown, depth = 0): Record<string, unknown> | un
 		"pattern",
 		"minimum",
 		"maximum",
+		"exclusiveMinimum",
+		"exclusiveMaximum",
+		"multipleOf",
 		"minLength",
 		"maxLength",
 		"minItems",
 		"maxItems",
+		"uniqueItems",
+		"minProperties",
+		"maxProperties",
 	];
 	for (const key of scalarKeys) {
 		const candidate = source[key];
-		if (["string", "number", "boolean"].includes(typeof candidate)) output[key] = candidate;
+		if (typeof candidate === "string" || typeof candidate === "boolean" || (typeof candidate === "number" && Number.isFinite(candidate))) output[key] = candidate;
 	}
+	if ("const" in source && jsonValue(source.const)) output.const = source.const;
 	if (Array.isArray(source.required)) {
 		output.required = source.required.filter((item): item is string => typeof item === "string");
 	}
 	if (Array.isArray(source.enum)) output.enum = source.enum.filter(jsonScalar);
-	if (jsonValue(source.default)) output.default = source.default;
+	if ("default" in source && jsonValue(source.default)) output.default = source.default;
 	if (typeof source.additionalProperties === "boolean") {
 		output.additionalProperties = source.additionalProperties;
 	} else if (source.additionalProperties && typeof source.additionalProperties === "object") {
@@ -253,16 +277,26 @@ function sanitizeSchema(value: unknown, depth = 0): Record<string, unknown> | un
 	return Object.keys(output).length > 0 ? output : undefined;
 }
 
+class HttpBodyError extends Error {
+	constructor(readonly status: number, message: string) {
+		super(message);
+	}
+}
+
 async function readJson(request: IncomingMessage): Promise<unknown> {
 	const chunks: Buffer[] = [];
 	let size = 0;
 	for await (const chunk of request) {
 		const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
 		size += bytes.length;
-		if (size > BODY_LIMIT) throw new CursorAcpError("invalid_input", "MCP request body is too large");
+		if (size > BODY_LIMIT) throw new HttpBodyError(413, "MCP request body is too large");
 		chunks.push(bytes);
 	}
-	return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+	try {
+		return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+	} catch {
+		throw new HttpBodyError(400, "MCP request body is not valid JSON");
+	}
 }
 
 function validBearerToken(header: string | undefined, token: string): boolean {
@@ -276,15 +310,16 @@ function toolError(text: string): CallToolResult {
 }
 
 function jsonScalar(value: unknown): value is null | string | number | boolean {
-	return value === null || ["string", "number", "boolean"].includes(typeof value);
+	return value === null || typeof value === "string" || typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value));
 }
 
-function jsonValue(value: unknown): boolean {
+function jsonValue(value: unknown, depth = 0): boolean {
+	if (depth > 16) return false;
 	if (jsonScalar(value)) return true;
-	if (Array.isArray(value)) return value.every(jsonValue);
+	if (Array.isArray(value)) return value.every((item) => jsonValue(item, depth + 1));
 	return Boolean(
 		value &&
 			typeof value === "object" &&
-			Object.values(value as Record<string, unknown>).every(jsonValue),
+			Object.values(value as Record<string, unknown>).every((item) => jsonValue(item, depth + 1)),
 	);
 }

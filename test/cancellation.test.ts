@@ -1,9 +1,9 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { CursorAcpConnection as Connection } from "../src/acp/connection.js";
+import { GrokAcpConnection as Connection } from "../src/acp/connection.js";
 
-const fixture = fileURLToPath(new URL("./fixtures/fake-cursor-agent.mjs", import.meta.url));
+const fixture = fileURLToPath(new URL("./fixtures/fake-grok.mjs", import.meta.url));
 
 describe("catalog refresh cancellation", () => {
 	it("observes an already-started request when cancellation precedes withAbort", async () => {
@@ -35,6 +35,16 @@ describe("catalog refresh cancellation", () => {
 			await connection.close();
 			expect(connection.process.alive).toBe(false);
 			await new Promise((resolve) => setTimeout(resolve, 25));
+		} finally { await connection.close(); }
+	});
+
+	it("forwards abort signal during initialization for newSession/authenticate/loadSession", async () => {
+		const connection = new Connection({ cwd: path.dirname(fixture), command: process.execPath, args: [fixture, "initialize-timeout"], initializeTimeoutMs: 5_000 });
+		const controller = new AbortController();
+		try {
+			const pending = connection.newSession(path.dirname(fixture), controller.signal);
+			controller.abort();
+			await expect(pending).rejects.toThrow(/cancel|abort/i);
 		} finally { await connection.close(); }
 	});
 });

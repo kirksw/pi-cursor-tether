@@ -15,46 +15,46 @@ import {
 	type SessionNotification,
 } from "@agentclientprotocol/sdk";
 
-import { PACKAGE_VERSION } from "../constants.js";
+import { BACKENDS, PACKAGE_VERSION } from "../constants.js";
 import { boundedNdjsonStream } from "./bounded-stream.js";
-import { abortError, CursorAcpError, redact } from "./errors.js";
-import { CursorProcess, type CursorProcessOptions } from "./process.js";
+import { abortError, GrokAcpError, redact } from "./errors.js";
+import { GrokProcess, type GrokProcessOptions } from "./process.js";
 
 const DEFAULT_OPERATION_TIMEOUT_MS = 120_000;
 
-export interface CursorConnectionHandlers {
+export interface GrokConnectionHandlers {
 	onUpdate?: (notification: SessionNotification) => void | Promise<void>;
 	onPermission?: (request: RequestPermissionRequest) => Promise<RequestPermissionResponse>;
-	onExtensionRequest?: (method: string, params: Record<string, unknown>) => Promise<Record<string, unknown>>;
-	onExtensionNotification?: (method: string, params: Record<string, unknown>) => void | Promise<void>;
 }
 
-export interface CursorConnectionOptions extends CursorProcessOptions {
-	handlers?: CursorConnectionHandlers;
+export interface GrokConnectionOptions extends GrokProcessOptions {
+	handlers?: GrokConnectionHandlers;
 	initializeTimeoutMs?: number;
 	operationTimeoutMs?: number;
 	maxFrameBytes?: number;
 }
 
-export class CursorAcpConnection {
-	readonly process: CursorProcess;
+export class GrokAcpConnection {
+	readonly process: GrokProcess;
 	readonly initialized: Promise<InitializeResponse>;
 	private readonly connection: ClientSideConnection;
 	private readonly operationTimeoutMs: number;
 	private readonly protocolFailure: Promise<never>;
 	private readonly processFailure: Promise<never>;
-	private handlers: CursorConnectionHandlers;
+	private handlers: GrokConnectionHandlers;
+	private readonly backend: keyof typeof BACKENDS;
 	private closePromise?: Promise<void>;
 
-	constructor(options: CursorConnectionOptions) {
+	constructor(options: GrokConnectionOptions) {
 		this.handlers = options.handlers ?? {};
+		this.backend = options.backend ?? "grok";
 		this.operationTimeoutMs = options.operationTimeoutMs ?? DEFAULT_OPERATION_TIMEOUT_MS;
-		this.process = new CursorProcess(options);
+		this.process = new GrokProcess(options);
 		let rejectProtocol!: (error: Error) => void;
 		this.protocolFailure = new Promise<never>((_resolve, reject) => { rejectProtocol = reject; });
 		void this.protocolFailure.catch(() => undefined);
 		this.processFailure = this.process.exited.then(({ code, signal }) => {
-			throw new CursorAcpError("process_exit", `Cursor ACP exited with ${signal ? `signal ${signal}` : `code ${String(code)}`}. Stderr was withheld from conversation output.`);
+			throw new GrokAcpError("process_exit", `${BACKENDS[this.backend].label} ACP exited with ${signal ? `signal ${signal}` : `code ${String(code)}`}. Stderr was withheld from conversation output.`);
 		});
 		void this.processFailure.catch(() => undefined);
 		const stream = boundedNdjsonStream(this.process.output, this.process.input, {
@@ -67,11 +67,9 @@ export class CursorAcpConnection {
 			() => ({
 				requestPermission: async (request) => this.handlers.onPermission?.(request) ?? { outcome: { outcome: "cancelled" } },
 				sessionUpdate: async (notification) => { await this.handlers.onUpdate?.(notification); },
-				extMethod: async (method, params) => {
-					if (!this.handlers.onExtensionRequest) throw RequestError.methodNotFound(method);
-					return this.handlers.onExtensionRequest(method, params);
-				},
-				extNotification: async (method, params) => { await this.handlers.onExtensionNotification?.(method, params); },
+				// Grok sends advisory extension notifications (e.g. MCP inventory updates).
+				// The tether does not consume them; unsupported requests still fail separately.
+				extNotification: async () => {},
 			}),
 			stream,
 		);
@@ -80,56 +78,56 @@ export class CursorAcpConnection {
 			clientCapabilities: {
 				fs: { readTextFile: false, writeTextFile: false },
 				terminal: false,
-				_meta: { parameterizedModelPicker: true },
+				...(this.backend === "cursor" ? { _meta: { parameterizedModelPicker: true } } : {}),
 			},
-			clientInfo: { name: "pi-cursor-tether", title: "Pi Cursor Tether", version: PACKAGE_VERSION },
+			clientInfo: { name: "pi-grok-tether", title: "Pi Grok Tether", version: PACKAGE_VERSION },
 		}), options.initializeTimeoutMs ?? 30_000, "initialize");
 		// Initialization can outlive a cancelled catalog refresh.
 		void this.initialized.catch(() => undefined);
 	}
 
-	setHandlers(handlers: CursorConnectionHandlers): void { this.handlers = handlers; }
+	setHandlers(handlers: GrokConnectionHandlers): void { this.handlers = handlers; }
 
 	async initialize(signal?: AbortSignal): Promise<InitializeResponse> {
 		const response = await this.withAbort(this.initialized, signal);
 		if (response.protocolVersion !== PROTOCOL_VERSION) {
 			await this.close();
-			throw new CursorAcpError("protocol", `Unsupported ACP protocol version ${String(response.protocolVersion)}`);
+			throw new GrokAcpError("protocol", `Unsupported ACP protocol version ${String(response.protocolVersion)}`);
 		}
 		return response;
 	}
 
 	async authenticate(request: AuthenticateRequest, signal?: AbortSignal, timeoutMs = 180_000): Promise<void> {
-		await this.initialize();
+		await this.initialize(signal);
 		await this.withAbort(this.withDeadline(this.connection.authenticate(request), timeoutMs, "authenticate"), signal);
 	}
 
-	async newSession(cwd: string, signal?: AbortSignal, mcpServers: McpServer[] = []): Promise<NewSessionResponse> {
-		await this.initialize();
-		return this.withAbort(this.withDeadline(this.connection.newSession({ cwd, mcpServers }), this.operationTimeoutMs, "session/new"), signal);
+	async newSession(cwd: string, signal?: AbortSignal, mcpServers: McpServer[] = [], _meta?: Record<string, unknown>): Promise<NewSessionResponse> {
+		await this.initialize(signal);
+		return this.withAbort(this.withDeadline(this.connection.newSession({ cwd, mcpServers, ...(_meta ? { _meta } : {}) }), this.operationTimeoutMs, "session/new"), signal);
 	}
 
-	async loadSession(sessionId: string, cwd: string, mcpServers: McpServer[] = [], signal?: AbortSignal): Promise<LoadSessionResponse> {
-		await this.initialize();
-		return this.withAbort(this.withDeadline(this.connection.loadSession({ sessionId, cwd, mcpServers }), this.operationTimeoutMs, "session/load"), signal);
-	}
-
-	async setModel(sessionId: string, modelId: string, signal?: AbortSignal): Promise<void> {
-		await this.withAbort(this.withDeadline(this.connection.unstable_setSessionModel({ sessionId, modelId }), this.operationTimeoutMs, "session/set_model"), signal);
+	async loadSession(sessionId: string, cwd: string, mcpServers: McpServer[] = [], signal?: AbortSignal, _meta?: Record<string, unknown>): Promise<LoadSessionResponse> {
+		await this.initialize(signal);
+		return this.withAbort(this.withDeadline(this.connection.loadSession({ sessionId, cwd, mcpServers, ...(_meta ? { _meta } : {}) }), this.operationTimeoutMs, "session/load"), signal);
 	}
 
 	async setMode(sessionId: string, modeId: string, signal?: AbortSignal): Promise<void> {
 		await this.withAbort(this.withDeadline(this.connection.setSessionMode({ sessionId, modeId }), this.operationTimeoutMs, "session/set_mode"), signal);
 	}
 
+	async listCursorModels(sessionId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+		return this.withAbort(this.withDeadline(this.connection.extMethod("cursor/list_available_models", { sessionId }), this.operationTimeoutMs, "cursor/list_available_models"), signal);
+	}
+
+	async setModel(sessionId: string, modelId: string, signal?: AbortSignal): Promise<void> {
+		await this.withAbort(this.withDeadline(this.connection.unstable_setSessionModel({ sessionId, modelId }), this.operationTimeoutMs, "session/set_model"), signal);
+	}
+
 	async setConfig(sessionId: string, configId: string, value: string | boolean, signal?: AbortSignal): Promise<SessionConfigOption[]> {
 		const request = typeof value === "boolean" ? { sessionId, configId, type: "boolean" as const, value } : { sessionId, configId, value };
 		const response = await this.withAbort(this.withDeadline(this.connection.setSessionConfigOption(request), this.operationTimeoutMs, "session/set_config_option"), signal);
 		return response.configOptions;
-	}
-
-	async listAvailableModels(sessionId: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
-		return this.withAbort(this.withDeadline(this.connection.extMethod("cursor/list_available_models", { sessionId }), this.operationTimeoutMs, "cursor/list_available_models"), signal);
 	}
 
 	async prompt(request: PromptRequest, signal?: AbortSignal): Promise<PromptResponse> {
@@ -149,6 +147,7 @@ export class CursorAcpConnection {
 			const abort = () => {
 				void this.cancel(request.sessionId).catch(() => undefined);
 				killTimer = setTimeout(() => void this.close().finally(() => finish(() => reject(abortError()))), 1_500);
+				killTimer.unref?.();
 			};
 			signal.addEventListener("abort", abort, { once: true });
 			pending.then((value) => finish(() => signal.aborted ? reject(abortError()) : resolve(value)), (error) => finish(() => reject(signal.aborted ? abortError() : error)));
@@ -167,7 +166,7 @@ export class CursorAcpConnection {
 		return new Promise((resolve, reject) => {
 			const abort = () => { void this.close(); reject(abortError()); };
 			signal.addEventListener("abort", abort, { once: true });
-			promise.then((value) => { signal.removeEventListener("abort", abort); resolve(value); }, (error) => { signal.removeEventListener("abort", abort); reject(classifyError(error)); });
+			promise.then((value) => { signal.removeEventListener("abort", abort); resolve(value); }, (error) => { signal.removeEventListener("abort", abort); reject(classifyError(error, this.backend)); });
 		});
 	}
 
@@ -175,11 +174,11 @@ export class CursorAcpConnection {
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		try {
 			return await Promise.race([
-				promise.catch((error: unknown) => { throw classifyError(error); }),
+				promise.catch((error: unknown) => { throw classifyError(error, this.backend); }),
 				this.protocolFailure,
 				this.processFailure,
 				new Promise<never>((_resolve, reject) => {
-					timer = setTimeout(() => { void this.close(); reject(new CursorAcpError("timeout", `Cursor ACP ${phase} timed out after ${timeoutMs}ms`)); }, timeoutMs);
+					timer = setTimeout(() => { void this.close(); reject(new GrokAcpError("timeout", `${BACKENDS[this.backend].label} ACP ${phase} timed out after ${timeoutMs}ms`)); }, timeoutMs);
 					timer.unref?.();
 				}),
 			]);
@@ -187,19 +186,20 @@ export class CursorAcpConnection {
 	}
 }
 
-function classifyError(error: unknown): Error {
-	if (error instanceof CursorAcpError) return error;
+function classifyError(error: unknown, backend: keyof typeof BACKENDS): Error {
+	if (error instanceof GrokAcpError) return error;
 	const structured = error instanceof RequestError ? error : error && typeof error === "object" && typeof (error as { code?: unknown }).code === "number" && typeof (error as { message?: unknown }).message === "string" ? error as { code: number; message: string; data?: unknown } : undefined;
 	if (structured) {
 		const detail = structuredDetail(structured.data);
 		const message = detail ? `${structured.message}: ${detail}` : structured.message;
-		if (structured.code === -32000) return new CursorAcpError("auth", `Cursor authentication required: ${message}`, { cause: error });
-		return new CursorAcpError("protocol", `Cursor ACP error ${structured.code}: ${message}`, { cause: error });
+		if (structured.code === -32000) return new GrokAcpError("auth", `${BACKENDS[backend].label} authentication required. Run /${backend}-login in Pi. ${message}`, { cause: error });
+		return new GrokAcpError("protocol", `${BACKENDS[backend].label} ACP error ${structured.code}: ${message}`, { cause: error });
 	}
 	return error instanceof Error ? error : new Error(String(error));
 }
 
 function structuredDetail(data: unknown): string | undefined {
+	if (typeof data === "string") return redact(data);
 	if (!data || typeof data !== "object") return undefined;
 	const record = data as Record<string, unknown>;
 	for (const value of [record.details, record.message]) if (typeof value === "string" && value.trim()) return redact(value.trim());

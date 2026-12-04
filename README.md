@@ -1,54 +1,52 @@
-# Pi Cursor Tether
+# Pi Grok Tether
 
-Use your Cursor subscription from [Pi](https://pi.dev/) through the official [Cursor Agent CLI's ACP interface](https://cursor.com/docs/cli/acp).
-Pi shows Cursor models in its model picker and can execute its own tools on Cursor's behalf over a local MCP bridge.
-Cursor keeps its own agent session, system instructions, and native tools; this is not a raw model API or a way to make Pi the sole tool executor.
+Use [Grok Build](https://docs.x.ai/build/overview) or the [legacy Cursor CLI](https://cursor.com/docs/cli/installation) from [Pi](https://pi.dev/) over ACP.
+Each backend uses its own CLI login and model catalog; the Cursor backend supports existing work accounts without requiring account unification.
+Pi can execute its own tools over a local MCP bridge, while each backend keeps its own agent session, instructions, and native tools.
 
-## Try it with Nix
+## Run with Nix
 
-Run the typecheck, unit tests, and an end-to-end Pi tool call against a local ACP fixture.
-This does not require the Cursor CLI or a Cursor account.
-
-```sh
-nix flake check
-```
-
-For live testing, install the [Cursor Agent CLI](https://cursor.com/docs/cli/installation), make sure `cursor-agent` is on `PATH`, and run `cursor-agent login`.
+The flake provides both `grok-build` and `cursor-cli` from its pinned nixpkgs input; no separate CLI installation is needed.
 
 ```sh
-nix run .#smoke  # One live text-only turn; may use subscription quota
-nix run . -- --model cursor-tether/default
+nix run . -- --model grok-tether/default    # Then /grok-login in Pi
+nix run . -- --model cursor-tether/default  # Then /cursor-login in Pi
+nix run .#smoke                            # One live Grok text turn; may use quota
 ```
 
-The live smoke uses a temporary working directory and separate Pi configuration, requests Ask mode, and disables Pi tools.
-It uses your normal Cursor CLI installation and login; Cursor may keep records of the request.
-The interactive command uses your normal Pi and Cursor configuration and runs in your current directory.
+The live smoke uses a temporary working directory and separate Pi configuration, with Pi tools disabled.
+It uses your normal Grok credentials and settings; Grok may keep records of the request.
+The interactive command uses your normal Pi and Grok configuration in your current directory.
+
+Run `nix flake check` for typechecking, unit tests, and an end-to-end Pi tool call against a local fixture for each backend.
+The checks do not require either account.
 
 ## Use an existing Pi installation
 
-Requires Pi 1.6 and either Node.js 22 (22.12 or later) or Node.js 24 or later.
+Requires Pi 1.6, Node.js 22 (22.12 or later) or 24 or later, and `grok` or `cursor-agent` on `PATH`.
 
 ```sh
 npm ci
-pi -e ./extensions/index.ts --model cursor-tether/default
+pi -e ./extensions/index.ts --model grok-tether/default
 ```
 
-Run `npm run check` and `npm run test:e2e` for the offline checks without Nix.
+- Grok: `/grok-login`, `/grok-status`, `/grok-tether models refresh`.
+- Cursor: `/cursor-login`, `/cursor-status`, `/cursor-tether models refresh`.
 
-Open `/model` to discover models available to your Cursor account, or run `/cursor-tether models refresh`.
-Use `/cursor-tether doctor` to check CLI availability and login.
-Authentication stays with the Cursor CLI; `CURSOR_API_KEY` and `CURSOR_AUTH_TOKEN` from the process environment are also supported.
+Use `/model` to switch between both providers in the same Pi session.
+Each provider's `default` entry keeps the CLI's current model; explicitly selecting a model uses the account's advertised choices.
+Cursor keeps its advertised configuration for the selected model, including its default reasoning and speed settings unless it exposes them as separate ACP controls.
+For terminal sign-in, use `nix run .#grok -- login` or `nix run .#cursor -- login`.
+Authentication stays with the corresponding CLI.
 
 ## Permissions and limits
 
-- Fresh installs request Cursor Ask mode and use Cursor's prompting policy, not `--force`.
-  Ask mode is not a sandbox; Cursor's native operations do not pass through Pi's tool hooks.
-- Enabled Pi tools are exposed to Cursor as `pi_<tool>` and execute in Pi.
-  Set `/cursor-tether pi-tools off` to disable the bridge.
-- Use `/cursor-tether mode agent` to opt into Cursor Agent mode.
-  Review [the security boundary](SECURITY.md) before enabling write-capable modes or changing permission settings.
-- Cursor may omit token and cost data; unavailable values are not estimates.
-  Pi session instructions are sent as context, not as a replacement for Cursor's system instructions.
+- Both backends default to prompting; under the default `prompt` policy, the Cursor backend also requests Ask mode before sending a prompt.
+- Enabled Pi tools are exposed as `pi_<tool>` and execute in Pi.
+  Disable the bridge per backend with `/grok-tether pi-tools off` or `/cursor-tether pi-tools off`.
+- Review [the security boundary](SECURITY.md) before changing permissions.
+- Unavailable token and cost data are not estimates.
+  Pi session instructions are sent as context, not as a replacement for Grok's system instructions.
 
 ## License
 

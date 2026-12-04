@@ -127,9 +127,9 @@ function enqueueFrame(
 	try {
 		value = JSON.parse(text);
 	} catch (cause) {
-		throw new Error("Cursor ACP emitted malformed JSON", { cause });
+		throw new Error("Grok ACP emitted malformed JSON", { cause });
 	}
-	if (!isMessage(value)) throw new Error("Cursor ACP emitted an invalid JSON-RPC message");
+	if (!isMessage(value)) throw new Error("Grok ACP emitted an invalid JSON-RPC message");
 	controller.enqueue(value);
 }
 
